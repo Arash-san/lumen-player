@@ -44,6 +44,12 @@ data class Track(
 }
 
 data class Chapter(val time: Double, val title: String)
+
+/**
+ * A subtitle file that lives somewhere else than the video: on the phone that sent the video, or with a web
+ * video. [select] turns it on as soon as the video opens (a subtitle someone picked on purpose).
+ */
+data class ExtSub(val url: String, val title: String, val lang: String = "", val select: Boolean = false)
 /**
  * [id] names the item in the watch history when [key] is not stable: a file streamed from a phone has a
  * new address every time, but should still resume where it stopped. [startAt] >= 0 overrides the saved position.
@@ -52,6 +58,8 @@ data class QueueItem(
     val key: String, val title: String, val folder: String = "", val id: String = "", val startAt: Double = -1.0,
     /** Name of the phone that sent this with "Play on TV"; empty for everything opened on this device. */
     val from: String = "",
+    /** Subtitle files that come with this video, loaded once it opens. */
+    val subs: List<ExtSub> = emptyList(),
 ) {
     val historyKey get() = id.ifEmpty { key }
     /** A file that lives on the phone and is streamed from it (as opposed to a web link the phone passed on). */
@@ -131,7 +139,9 @@ class Player(private val ctx: Context, private val prefs: Prefs, private val his
     private var surfaceReady = false
     private var pending: Int? = null
     private var restoreFor: String? = null
-    private var pendingWebSubs: List<Pair<String, String>> = emptyList()
+    private var pendingSubs: List<ExtSub> = emptyList()
+    /** Subtitle files loaded from this phone by hand, per video, so "Play on TV" can take them along. */
+    val loadedSubs = mutableMapOf<String, List<Pair<Uri, String>>>()
     private var starting = false
     var onEvent: (String) -> Unit = {}
     private var hwdecNow = ""
@@ -280,7 +290,7 @@ class Player(private val ctx: Context, private val prefs: Prefs, private val his
                     opts += "stream-lavf-o=" + q("reconnect=1,reconnect_delay_max=30")
                     opts += "network-timeout=20"
                 }
-                pendingWebSubs = target.subs
+                pendingSubs = target.subs
                 webQuality = target.quality
                 mpv?.command(arrayOf("loadfile", target.url, "replace", "-1", opts.joinToString(",")))
             } catch (e: Exception) {
@@ -297,7 +307,7 @@ class Player(private val ctx: Context, private val prefs: Prefs, private val his
     }
 
     private class Target(val url: String, val title: String, val audio: String? = null,
-                         val subs: List<Pair<String, String>> = emptyList(), val quality: String = "")
+                         val subs: List<ExtSub> = emptyList(), val quality: String = "")
 
     private suspend fun resolve(item: QueueItem): Target = withContext(Dispatchers.IO) {
         val k = item.key
@@ -307,12 +317,12 @@ class Player(private val ctx: Context, private val prefs: Prefs, private val his
                     ?: throw IllegalStateException("no file descriptor")
                 Target("fdclose://${pfd.detachFd()}", item.title)
             }
-            item.phoneFile -> Target(k, item.title)                   // a file on a phone: nothing to look up
+            item.phoneFile -> Target(k, item.title, subs = item.subs)  // a file on a phone: nothing to look up
             k.startsWith("http", true) && WebVideo.isWebPage(k) -> {
                 val r = WebVideo.resolve(k, prefs.streamQuality)
-                Target(r.video, r.title, r.audio, r.subtitles, r.quality)
+                Target(r.video, r.title, r.audio, r.subtitles.map { (url, lang) -> ExtSub(url, lang, lang) } + item.subs, r.quality)
             }
-            else -> Target(k, item.title)
+            else -> Target(k, item.title, subs = item.subs)
         }
     }
 
@@ -377,6 +387,17 @@ class Player(private val ctx: Context, private val prefs: Prefs, private val his
     fun addSubtitle(uri: Uri, name: String) = scope.launch {
         val fd = withContext(Dispatchers.IO) { ctx.contentResolver.openFileDescriptor(uri, "r")?.detachFd() } ?: return@launch
         cmd("sub-add", "fdclose://$fd", "select", name)
+        current?.let { c -> loadedSubs[c.historyKey] = (loadedSubs[c.historyKey] ?: emptyList()) + (uri to name) }
+    }
+
+    /**
+     * Adds a subtitle file from a link (one a phone serves, for example) to what is playing, and remembers it
+     * with the queue item so it comes back when the video is played again.
+     */
+    fun addSubtitleLink(sub: ExtSub) {
+        cmd("sub-add", sub.url, if (sub.select) "select" else "auto", sub.title, sub.lang)
+        val i = index
+        if (i in queue.indices) queue = queue.toMutableList().also { it[i] = it[i].copy(subs = it[i].subs + sub.copy(select = false)) }
     }
 
     fun addAudio(uri: Uri, name: String) = scope.launch {
@@ -432,12 +453,12 @@ class Player(private val ctx: Context, private val prefs: Prefs, private val his
         )
     }
 
-    private fun restoreState() {
+    private fun restoreState(keepSubtitle: Boolean = false) {
         val key = restoreFor ?: return
         restoreFor = null
         if (!prefs.resume) return
         val e = history.get(key) ?: return
-        if (e.sid.isNotEmpty()) set("sid", e.sid)
+        if (e.sid.isNotEmpty() && !keepSubtitle) set("sid", e.sid)
         if (e.aid.isNotEmpty() && e.aid != "no") set("aid", e.aid)
         if (e.secondarySid.isNotEmpty() && e.secondarySid != "no") set("secondary-sid", e.secondarySid)
         if (e.subDelay != 0.0) changeSubDelay(e.subDelay)
@@ -470,9 +491,12 @@ class Player(private val ctx: Context, private val prefs: Prefs, private val his
             MpvEvent.MPV_EVENT_START_FILE -> starting = true
             MpvEvent.MPV_EVENT_FILE_LOADED -> {
                 loading = false; starting = false
-                restoreState()
-                pendingWebSubs.forEach { (url, lang) -> cmd("sub-add", url, "auto", lang, lang) }
-                pendingWebSubs = emptyList()
+                // the subtitle files first, so a track number saved with the watch history points at the same one again;
+                // a subtitle sent with the video on purpose wins over the track that was on last time
+                pendingSubs.forEach { sub -> cmd("sub-add", sub.url, if (sub.select) "select" else "auto", sub.title, sub.lang) }
+                val chosen = pendingSubs.any { it.select }
+                pendingSubs = emptyList()
+                restoreState(keepSubtitle = chosen)
                 onEvent("loaded")
             }
             MpvEvent.MPV_EVENT_END_FILE -> {

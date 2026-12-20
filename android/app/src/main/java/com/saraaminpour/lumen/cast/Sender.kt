@@ -54,10 +54,14 @@ data class Tv(val id: String, val name: String, val host: String, val port: Int)
     }
 }
 
+/** A subtitle track of what the TV plays. */
+data class TvSub(val id: Int, val title: String, val lang: String, val external: Boolean)
+
 /** What the TV reports about playback. */
 data class TvStatus(
     val state: String = "idle", val title: String = "", val position: Double = 0.0, val duration: Double = 0.0,
     val index: Int = 0, val count: Int = 0, val error: String = "", val mine: Boolean = false, val buffering: Boolean = false,
+    val subs: List<TvSub> = emptyList(), val sid: String = "no", val subDelay: Double = 0.0,
 ) {
     val playing get() = state == "playing"
     val live get() = state == "playing" || state == "paused" || state == "loading" || state == "ended"
@@ -109,9 +113,14 @@ class TvClient(private val prefs: Prefs, private val myName: String) {
         val r = call(tv, "GET", "/lumen/status", null)
         if (!r.ok) return null
         val o = r.json
+        val subs = o.optJSONArray("subs") ?: JSONArray()
         return TvStatus(
             o.optString("state", "idle"), o.optString("title"), o.optDouble("position", 0.0), o.optDouble("duration", 0.0),
             o.optInt("index"), o.optInt("count"), o.optString("error"), o.optBoolean("mine"), o.optBoolean("buffering"),
+            (0 until subs.length()).mapNotNull { i ->
+                subs.optJSONObject(i)?.let { TvSub(it.optInt("id"), it.optString("title"), it.optString("lang"), it.optBoolean("external")) }
+            },
+            o.optString("sid", "no"), o.optDouble("subDelay", 0.0),
         )
     }
 
@@ -206,6 +215,8 @@ object CastSession {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var job: Job? = null
     private var client: TvClient? = null
+    /** This phone's address as the TV sees it, while a session runs. */
+    private var myHost: String? = null
 
     val active get() = phase == Phase.Connecting || phase == Phase.Approval || phase == Phase.Active
 
@@ -214,8 +225,14 @@ object CastSession {
         return client ?: TvClient(app.prefs, deviceName(app)).also { client = it }
     }
 
-    /** Sends files (and/or web links) to [target] and starts playing the first one. */
-    fun send(ctx: Context, target: Tv, uris: List<Uri>, links: List<Pair<String, String>> = emptyList(), position: Double = -1.0) {
+    /**
+     * Sends files (and/or web links) to [target] and starts playing the first one. [subs] are subtitle files on
+     * this phone; each goes with the video whose name it matches, or with the first video.
+     */
+    fun send(
+        ctx: Context, target: Tv, uris: List<Uri>, links: List<Pair<String, String>> = emptyList(), position: Double = -1.0,
+        subs: List<Uri> = emptyList(),
+    ) {
         val app = ctx.applicationContext as LumenApp
         val c = client(app)
         job?.cancel()
@@ -229,6 +246,7 @@ object CastSession {
                         Socket().use { s -> s.connect(InetSocketAddress(target.host.substringBefore('%'), target.port), 4000); s.localAddress.hostAddress }
                     } catch (_: Exception) { null }
                 } ?: return@launch fail(app, "${target.name} isn't answering. Is it on, and on the same Wi-Fi?")
+                CastSession.myHost = myHost
 
                 // a TV that has not met this phone asks its owner first
                 var waited = 0
@@ -252,8 +270,16 @@ object CastSession {
                 val port = withContext(Dispatchers.IO) { MediaServer.start(app) }
                 val served = withContext(Dispatchers.IO) { uris.mapNotNull { MediaServer.add(app, it) } }
                 if (served.isEmpty() && links.isEmpty()) return@launch fail(app, "Lumen couldn't open that file.")
+                val subFiles = withContext(Dispatchers.IO) { subs.mapNotNull { MediaServer.add(app, it, subtitle = true) } }
+                val pairs = Subtitles.pair(served.map { it.name }, subFiles.map { it.name })
                 val arr = JSONArray()
-                served.forEach { arr.put(JSONObject().put("url", MediaServer.url(it, myHost)).put("title", it.title).put("id", it.id)) }
+                served.forEachIndexed { vi, it ->
+                    val o = JSONObject().put("url", MediaServer.url(it, myHost)).put("title", it.title).put("id", it.id)
+                    pairs[vi]?.let { list ->
+                        o.put("subs", JSONArray().apply { list.forEach { si -> put(subJson(subFiles[si], myHost)) } })
+                    }
+                    arr.put(o)
+                }
                 links.forEach { (url, title) -> arr.put(JSONObject().put("url", url).put("title", title)) }
                 titles = served.map { it.title } + links.map { it.second }
                 Log.i("LumenCast", "serving ${served.size} file(s) on $myHost:$port to ${target.address}")
@@ -304,6 +330,23 @@ object CastSession {
         end(app, if (seenLive) "" else "The TV didn't start playing.")
     }
 
+    private fun subJson(item: MediaServer.Item, host: String) = JSONObject().put("url", MediaServer.url(item, host))
+        .put("title", item.title).put("lang", Subtitles.language(item.name))
+
+    /** Adds a subtitle file from this phone to what the TV plays now, and turns it on. */
+    fun addSubtitle(ctx: Context, uri: Uri) {
+        val t = tv ?: return
+        val host = myHost ?: return
+        val app = ctx.applicationContext as LumenApp
+        val c = client(app)
+        scope.launch {
+            val item = withContext(Dispatchers.IO) { MediaServer.add(app, uri, subtitle = true) }
+            if (item == null) { message = "Lumen couldn't open that subtitle file."; return@launch }
+            val r = withContext(Dispatchers.IO) { c.call(t, "POST", "/lumen/control", subJson(item, host).put("cmd", "subAdd")) }
+            message = if (r.ok) "" else "The TV couldn't load that subtitle file."
+        }
+    }
+
     fun control(ctx: Context, cmd: String, value: Double = 0.0) {
         val t = tv ?: return
         val c = client(ctx)
@@ -312,6 +355,8 @@ object CastSession {
             "toggle" -> status.copy(state = if (status.playing) "paused" else "playing")
             "seek" -> status.copy(position = value)
             "seekBy" -> status.copy(position = (status.position + value).coerceIn(0.0, status.duration.coerceAtLeast(0.0)))
+            "sub" -> status.copy(sid = if (value > 0) value.toInt().toString() else "no")
+            "subDelay" -> status.copy(subDelay = value)
             else -> status
         }
         scope.launch(Dispatchers.IO) { c.call(t, "POST", "/lumen/control", JSONObject().put("cmd", cmd).put("value", value)) }
@@ -336,7 +381,7 @@ object CastSession {
 
     private fun end(app: LumenApp, text: String) {
         phase = if (text.isEmpty()) Phase.Idle else Phase.Failed
-        message = text; status = TvStatus(); lost = false
+        message = text; status = TvStatus(); lost = false; myHost = null
         CastService.stop(app); MediaServer.stop()
     }
 }

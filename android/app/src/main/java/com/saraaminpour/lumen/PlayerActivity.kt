@@ -152,6 +152,7 @@ class PlayerActivity : ComponentActivity() {
             if (sendFiles) files.map { Uri.parse(it.key) } else emptyList(),
             if (sendFiles) emptyList() else links.map { it.key to it.title },
             player.position,
+            if (sendFiles) player.loadedSubs[first.historyKey]?.map { it.first } ?: emptyList() else emptyList(),
         )
         player.pause()
         startActivity(Intent(this, com.saraaminpour.lumen.cast.CastActivity::class.java))

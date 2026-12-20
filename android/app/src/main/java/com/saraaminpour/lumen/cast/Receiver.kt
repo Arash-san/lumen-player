@@ -27,6 +27,7 @@ import com.saraaminpour.lumen.LumenApp
 import com.saraaminpour.lumen.MainActivity
 import com.saraaminpour.lumen.PlayerActivity
 import com.saraaminpour.lumen.R
+import com.saraaminpour.lumen.player.ExtSub
 import com.saraaminpour.lumen.player.QueueItem
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,6 +35,7 @@ import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import kotlin.math.roundToInt
 import java.util.concurrent.TimeUnit
 
 /** A phone waiting for "Allow" on the TV screen. */
@@ -44,7 +46,7 @@ data class PendingClient(val id: String, val name: String, val keyHash: String, 
  *
  *   GET  /lumen/info      who am I (no auth; used to find and name TVs)
  *   POST /lumen/hello     am I allowed? (a new phone triggers the Allow prompt on the TV)
- *   POST /lumen/play      {items:[{url,title,id}], index, position}
+ *   POST /lumen/play      {items:[{url,title,id,subs:[{url,title,lang}]}], index, position}
  *   GET  /lumen/status    what is playing, where
  *   POST /lumen/control   {cmd: toggle|play|pause|seek|seekBy|next|prev|stop, value}
  *
@@ -158,9 +160,11 @@ object Receiver {
             // http(s) only: nothing a phone sends may reach files or other protocols on the TV
             if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return@mapNotNull null
             val id = it.optString("id").filter { c -> c.isLetterOrDigit() }.take(40)
+            val subsJson = it.optJSONArray("subs") ?: JSONArray()
+            val subs = (0 until minOf(subsJson.length(), 12)).mapNotNull { j -> subtitle(subsJson.optJSONObject(j), j == 0) }
             QueueItem(
                 url, it.optString("title").ifEmpty { "Video" }.take(200), "From $from",
-                id = if (id.isEmpty()) "" else "cast:$id", startAt = if (i == index) position else -1.0, from = from,
+                id = if (id.isEmpty()) "" else "cast:$id", startAt = if (i == index) position else -1.0, from = from, subs = subs,
             )
         }
         if (items.isEmpty()) return err(400, "empty", "Nothing to play")
@@ -175,6 +179,14 @@ object Receiver {
             return err(409, "closed", "Open Lumen on the TV, then it starts playing.")
         }
         return HttpResponse.json(200, JSONObject().put("ok", true).put("count", items.size).toString())
+    }
+
+    /** A subtitle file a phone offers; http(s) only, like the videos. [select] turns it on when the video opens. */
+    private fun subtitle(o: JSONObject?, select: Boolean): ExtSub? {
+        val url = o?.optString("url") ?: return null
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return null
+        val lang = o.optString("lang").filter { it.isLetter() }.take(8)
+        return ExtSub(url, o.optString("title").ifEmpty { "Subtitles" }.take(120), lang, select)
     }
 
     /** Hands a waiting request to the player. Main thread. Returns false when Lumen may not come to the front. */
@@ -223,6 +235,12 @@ object Receiver {
         o.put("index", p.index); o.put("count", p.queue.size)
         o.put("error", p.error)
         o.put("mine", sessionClient == clientId && cur?.from?.isNotEmpty() == true)
+        // the subtitle tracks, so the phone can switch them and fix their timing
+        val subs = JSONArray()
+        p.tracks.filter { it.type == "sub" }.forEach { t ->
+            subs.put(JSONObject().put("id", t.id).put("title", t.label).put("lang", t.lang).put("external", t.external))
+        }
+        o.put("subs", subs); o.put("sid", p.sid); o.put("subDelay", p.subDelay)
         if (debug) o.put("debug", JSONObject().put("video", "${p.videoCodec} ${p.videoW}x${p.videoH}").put("fps", p.fps)
             .put("hwdec", p.hwdecCurrent).put("voDrops", p.dropped).put("cache", p.cacheTime - p.position).put("audio", p.audioCodec)
             .put("decDrops", p.mpv?.getPropertyString("decoder-frame-drop-count") ?: "")
@@ -245,6 +263,9 @@ object Receiver {
                 "seekBy" -> a.ui.seek(p, v)
                 "next" -> p.next()
                 "prev" -> p.previous()
+                "sub" -> p.selectTrack("sub", v.toInt().takeIf { it > 0 })
+                "subDelay" -> p.changeSubDelay((v.coerceIn(-600.0, 600.0) * 1000).roundToInt() / 1000.0)
+                "subAdd" -> p.addSubtitleLink(subtitle(o, true) ?: return@onMain false)
                 "stop" -> a.finish()
                 else -> return@onMain false
             }

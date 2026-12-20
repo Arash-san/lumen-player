@@ -179,7 +179,12 @@ The phone serves the file, the TV plays it as it arrives, and you can seek anywh
    in the player to move what you are watching.
 4. Pick the TV from the list. The first time, the TV asks whether this phone may play. Press **Allow**.
 
-The phone then works as a remote with play, pause, seek, next, previous and stop. A notification shows what is
+Subtitles come along too. After choosing a video, tap **Add subtitles** and pick an `.srt`, `.ass` or `.vtt` file,
+or pick the video and its subtitle file together in **Browse files**. A subtitle file goes with the video whose
+name it matches. Subtitles inside the video file work as well.
+
+The phone then works as a remote with play, pause, seek, next, previous and stop. It can also switch subtitle
+tracks, add a subtitle file while the video plays, and shift the subtitle timing. A notification shows what is
 playing, and the phone keeps serving the file while its screen is off. The TV remembers where each video stopped.
 If the TV is missing from the list, tap **Add a TV by its address** and type the address shown on the home
 screen of the TV. A phone can also start a video while Lumen is closed on the TV once you turn on

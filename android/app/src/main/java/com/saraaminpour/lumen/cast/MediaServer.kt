@@ -61,7 +61,7 @@ object MediaServer {
     private fun close(i: Item) { runCatching { i.channel?.close() }; runCatching { i.afd?.close() } }
 
     /** Makes [uri] available to the TV. Null when the file cannot be opened. */
-    fun add(ctx: Context, uri: Uri): Item? {
+    fun add(ctx: Context, uri: Uri, subtitle: Boolean = false): Item? {
         val r = ctx.contentResolver
         var name = ""; var size = -1L
         try {
@@ -90,11 +90,12 @@ object MediaServer {
         }
         if (name.isEmpty()) name = uri.lastPathSegment?.substringAfterLast('/') ?: "video"
         val ext = name.substringAfterLast('.', "").lowercase()
-        val mime = r.getType(uri)?.takeIf { it.contains('/') && it != "application/octet-stream" }
+        val mime = if (subtitle) Subtitles.mime(name) else r.getType(uri)?.takeIf { it.contains('/') && it != "application/octet-stream" }
             ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "video/mp4"
         // the same file gets the same id every time, so the TV can resume it where it stopped
         val id = MessageDigest.getInstance("SHA-1").digest("$name|$size".toByteArray()).take(10).joinToString("") { "%02x".format(it) }
-        val item = Item(id, uri, name, size, mime, com.saraaminpour.lumen.data.Library.title(ctx, uri), afd, channel)
+        val title = if (subtitle) Subtitles.title(name) else com.saraaminpour.lumen.data.Library.title(ctx, uri)
+        val item = Item(id, uri, name, size, mime, title, afd, channel)
         items.put(id, item)?.let { close(it) }
         return item
     }

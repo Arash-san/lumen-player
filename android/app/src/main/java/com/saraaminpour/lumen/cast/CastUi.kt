@@ -54,6 +54,9 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -98,6 +101,9 @@ import com.saraaminpour.lumen.ui.LSlider
 import com.saraaminpour.lumen.ui.LocalAccent
 import com.saraaminpour.lumen.ui.LumenTheme
 import com.saraaminpour.lumen.ui.PillButton
+import com.saraaminpour.lumen.ui.Chip
+import com.saraaminpour.lumen.ui.fmtDelay
+import com.saraaminpour.lumen.player.delayMeaning
 import com.saraaminpour.lumen.ui.extractLink
 import com.saraaminpour.lumen.ui.fmtTime
 import com.saraaminpour.lumen.ui.focusRing
@@ -136,11 +142,12 @@ fun CastPrompt() {
 }
 
 /** What the player hands over when "Play on TV" is pressed while watching. */
-class Handoff(val uris: List<Uri>, val links: List<Pair<String, String>>, val position: Double)
+class Handoff(val uris: List<Uri>, val links: List<Pair<String, String>>, val position: Double, val subs: List<Uri> = emptyList())
 
 /** On the phone: pick videos, pick a TV, then a remote control for what is playing there. */
 class CastActivity : ComponentActivity() {
     private val picked = mutableStateOf<List<Uri>>(emptyList())
+    private val subs = mutableStateOf<List<Uri>>(emptyList())
     private val links = mutableStateOf<List<Pair<String, String>>>(emptyList())
     private val position = mutableStateOf(-1.0)
     private val openPicker = mutableStateOf(false)
@@ -150,7 +157,7 @@ class CastActivity : ComponentActivity() {
         enableEdgeToEdge()
         read(intent)
         setContent {
-            LumenTheme(lumen.prefs.accent) { CastScreen(picked, links, position, openPicker) { finish() } }
+            LumenTheme(lumen.prefs.accent) { CastScreen(picked, subs, links, position, openPicker) { finish() } }
         }
     }
 
@@ -163,25 +170,36 @@ class CastActivity : ComponentActivity() {
     private fun read(i: Intent?) {
         handoff?.let { h ->
             handoff = null
-            picked.value = h.uris; links.value = h.links; position.value = h.position
+            picked.value = h.uris; subs.value = h.subs; links.value = h.links; position.value = h.position
             return
         }
         when (i?.action) {
             Intent.ACTION_SEND -> {
                 val stream: Uri? = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java) else i.getParcelableExtra(Intent.EXTRA_STREAM)
                 val link = i.getStringExtra(Intent.EXTRA_TEXT)?.let { extractLink(it) }
-                if (stream != null) { picked.value = listOf(stream); links.value = emptyList(); position.value = -1.0 }
+                if (stream != null) shared(listOf(stream))
                 else if (link != null) { links.value = listOf(link to link); picked.value = emptyList(); position.value = -1.0 }
                 i.action = Intent.ACTION_MAIN
             }
             Intent.ACTION_SEND_MULTIPLE -> {
                 val list: List<Uri> = (if (Build.VERSION.SDK_INT >= 33) i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
                     else i.getParcelableArrayListExtra(Intent.EXTRA_STREAM)) ?: emptyList()
-                if (list.isNotEmpty()) { picked.value = list; links.value = emptyList(); position.value = -1.0 }
+                if (list.isNotEmpty()) shared(list)
                 i.action = Intent.ACTION_MAIN
             }
             else -> if (i?.getBooleanExtra(EXTRA_PICK, false) == true) { openPicker.value = true; i.removeExtra(EXTRA_PICK) }
         }
+    }
+
+    /** Files shared to Lumen: videos to play, and subtitle files for them (or for what already plays). */
+    private fun shared(list: List<Uri>) {
+        val (subFiles, videos) = list.partition { Subtitles.isSubtitle(this, it) }
+        if (videos.isEmpty()) {
+            if (CastSession.phase == CastSession.Phase.Active) subFiles.forEach { CastSession.addSubtitle(this, it) }
+            else subs.value = (subs.value + subFiles).distinct()
+            return
+        }
+        picked.value = videos; subs.value = subFiles; links.value = emptyList(); position.value = -1.0
     }
 
     companion object {
@@ -192,7 +210,8 @@ class CastActivity : ComponentActivity() {
 
 @Composable
 private fun CastScreen(
-    picked: MutableState<List<Uri>>, links: MutableState<List<Pair<String, String>>>, position: MutableState<Double>,
+    picked: MutableState<List<Uri>>, subs: MutableState<List<Uri>>, links: MutableState<List<Pair<String, String>>>,
+    position: MutableState<Double>,
     openPicker: MutableState<Boolean>, close: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -215,18 +234,39 @@ private fun CastScreen(
     val names = remember(picked.value, links.value) {
         picked.value.map { Library.title(ctx, it) } + links.value.map { it.second }
     }
+    val subNames = remember(subs.value) { subs.value.map { Library.displayName(ctx, it) ?: "Subtitles" } }
     val hasMedia = picked.value.isNotEmpty() || links.value.isNotEmpty()
 
-    fun keep(uris: List<Uri>) {
+    fun hold(uris: List<Uri>) =
         uris.forEach { runCatching { ctx.contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
-        picked.value = uris; links.value = emptyList(); position.value = -1.0
+    fun keep(uris: List<Uri>, withSubs: List<Uri> = emptyList()) {
+        hold(uris + withSubs)
+        picked.value = uris; subs.value = withSubs; links.value = emptyList(); position.value = -1.0
+    }
+    /** Subtitle files picked on their own: for what already plays on the TV, or for the videos chosen here. */
+    fun addSubs(list: List<Uri>) {
+        if (list.isEmpty()) {
+            android.widget.Toast.makeText(ctx, "Those aren't subtitle files (.srt, .ass, .vtt…)", android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        hold(list)
+        if (CastSession.phase == CastSession.Phase.Active) list.forEach { CastSession.addSubtitle(ctx, it) }
+        else subs.value = (subs.value + list).distinct()
     }
     val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(50)) { uris ->
         if (uris.isNotEmpty()) keep(uris)
     }
+    // the file browser can pick a video and its subtitle file together
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isNotEmpty()) keep(uris)
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        val (subFiles, videos) = uris.partition { Subtitles.isSubtitle(ctx, it) }
+        if (videos.isNotEmpty()) keep(videos, subFiles) else addSubs(subFiles)
     }
+    val pickSubs = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) addSubs(uris.filter { Subtitles.isSubtitle(ctx, it) })
+    }
+    fun browse() = pickFiles.launch(arrayOf("video/*", "audio/*", "application/x-matroska", "application/x-subrip", "text/*", "application/octet-stream"))
+    fun chooseSubs() = pickSubs.launch(arrayOf("*/*"))
     val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     fun gallery() = pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
 
@@ -234,7 +274,7 @@ private fun CastScreen(
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
-        CastSession.send(ctx, tv, picked.value, links.value, position.value)
+        CastSession.send(ctx, tv, picked.value, links.value, position.value, subs.value)
         saved = TvStore.list(app.prefs)
     }
 
@@ -269,6 +309,7 @@ private fun CastScreen(
                     Remote(
                         onPickMore = { autoTried = true; gallery() },
                         onChangeTv = { CastSession.stop(ctx); autoTried = true },
+                        onAddSubs = { chooseSubs() },
                     )
                     // new videos picked while something is playing go to the same TV
                     LaunchedEffect(picked.value) {
@@ -283,9 +324,11 @@ private fun CastScreen(
                         Step(1, "Choose what to play")
                         if (!hasMedia) {
                             PillButton("Choose videos", Modifier.fillMaxWidth(), Icons.Rounded.VideoLibrary, primary = true, height = 50.dp) { gallery() }
-                            PillButton("Browse files", Modifier.fillMaxWidth(), Icons.Rounded.FolderOpen, height = 44.dp) {
-                                pickFiles.launch(arrayOf("video/*", "audio/*", "application/x-matroska"))
-                            }
+                            PillButton("Browse files", Modifier.fillMaxWidth(), Icons.Rounded.FolderOpen, height = 44.dp) { browse() }
+                            Text(
+                                "In Browse files you can pick a video together with its subtitle file.",
+                                color = C.textFaint, fontSize = 12.sp, lineHeight = 17.sp,
+                            )
                         } else {
                             names.take(4).forEachIndexed { i, n ->
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -295,12 +338,25 @@ private fun CastScreen(
                                 }
                             }
                             if (names.size > 4) Text("and ${names.size - 4} more", color = C.textFaint, fontSize = 12.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PillButton("Choose others", icon = Icons.Rounded.VideoLibrary, height = 38.dp) { autoTried = true; gallery() }
-                                PillButton("Files", icon = Icons.Rounded.FolderOpen, height = 38.dp) {
-                                    autoTried = true; pickFiles.launch(arrayOf("video/*", "audio/*", "application/x-matroska"))
+                            subNames.forEachIndexed { i, n ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(Modifier.width(76.dp), contentAlignment = Alignment.Center) {
+                                        Icon(Icons.Rounded.Subtitles, null, tint = accent.light, modifier = Modifier.size(20.dp))
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Text(n, color = C.textDim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    IconBtn(Icons.Rounded.Close, size = 34.dp, tint = C.textFaint, desc = "Remove this subtitle file") {
+                                        subs.value = subs.value.filterIndexed { j, _ -> j != i }
+                                    }
                                 }
                             }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PillButton("Choose others", icon = Icons.Rounded.VideoLibrary, height = 38.dp) { autoTried = true; gallery() }
+                                PillButton("Files", icon = Icons.Rounded.FolderOpen, height = 38.dp) { autoTried = true; browse() }
+                            }
+                            if (picked.value.isNotEmpty()) PillButton(
+                                if (subs.value.isEmpty()) "Add subtitles" else "Add more subtitles", icon = Icons.Rounded.Subtitles, height = 38.dp,
+                            ) { autoTried = true; chooseSubs() }
                         }
                     }
                     // ---- 2: where ----
@@ -401,7 +457,7 @@ private fun Step(n: Int, title: String) {
 
 /** The phone as a remote control for what it sent to the TV. */
 @Composable
-private fun Remote(onPickMore: () -> Unit, onChangeTv: () -> Unit) {
+private fun Remote(onPickMore: () -> Unit, onChangeTv: () -> Unit, onAddSubs: () -> Unit) {
     val ctx = LocalContext.current
     val accent = LocalAccent.current
     val s = CastSession.status
@@ -473,6 +529,7 @@ private fun Remote(onPickMore: () -> Unit, onChangeTv: () -> Unit) {
                 IconBtn(Icons.Rounded.Forward10, size = 54.dp, desc = "Forward 10 seconds") { CastSession.control(ctx, "seekBy", 10.0) }
                 IconBtn(Icons.Rounded.SkipNext, size = 48.dp, desc = "Next", enabled = s.index + 1 < s.count) { CastSession.control(ctx, "next") }
             }
+            SubtitleRemote(s, onAddSubs)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (CastSession.active) {
@@ -489,6 +546,51 @@ private fun Remote(onPickMore: () -> Unit, onChangeTv: () -> Unit) {
             )
             Text("Use another TV", color = accent.light, fontSize = 12.sp,
                 modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onChangeTv).padding(6.dp))
+        }
+    }
+}
+
+/** Subtitles of what plays on the TV: which track, from a file on this phone, and their timing. */
+@Composable
+private fun SubtitleRemote(s: TvStatus, onAddSubs: () -> Unit) {
+    val ctx = LocalContext.current
+    val accent = LocalAccent.current
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(C.card).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.Subtitles, null, tint = accent.light, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Subtitles", color = C.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            PillButton("Add file", icon = Icons.Rounded.Add, height = 32.dp, onClick = onAddSubs)
+        }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Chip("Off", s.sid == "no" || s.sid.isEmpty()) { CastSession.control(ctx, "sub", 0.0) }
+            s.subs.forEach { t -> Chip(t.title.take(40), s.sid == t.id.toString()) { CastSession.control(ctx, "sub", t.id.toDouble()) } }
+        }
+        if (s.subs.isEmpty()) Text(
+            "This video has no subtitles of its own. Add a subtitle file from this phone (.srt, .ass, .vtt).",
+            color = C.textFaint, fontSize = 12.sp, lineHeight = 17.sp,
+        )
+        if (s.sid != "no" && s.sid.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Timing ${fmtDelay(s.subDelay)}", color = if (kotlin.math.abs(s.subDelay) < 0.0005) C.text else accent.light,
+                        fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text(delayMeaning(s.subDelay), color = C.textFaint, fontSize = 11.sp)
+                }
+                PillButton("Reset", icon = Icons.Rounded.RestartAlt, height = 32.dp, enabled = kotlin.math.abs(s.subDelay) > 0.0005) {
+                    CastSession.control(ctx, "subDelay", 0.0)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                listOf(-1.0 to "−1 s", -0.1 to "−0.1 s", 0.1 to "+0.1 s", 1.0 to "+1 s").forEach { (d, t) ->
+                    PillButton(t, Modifier.weight(1f), height = 34.dp) {
+                        CastSession.control(ctx, "subDelay", Math.round((s.subDelay + d) * 1000) / 1000.0)
+                    }
+                }
+            }
         }
     }
 }
